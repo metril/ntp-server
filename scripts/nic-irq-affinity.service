@@ -1,0 +1,17 @@
+[Unit]
+Description=Pin the NIC IRQ(s) to the chrony CPUs
+After=network-online.target
+Wants=network-online.target
+# Retry for ~5 min if the default route isn't up yet, then give up.
+StartLimitIntervalSec=600
+StartLimitBurst=30
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Restart=on-failure
+RestartSec=10
+ExecStart=/usr/local/sbin/nic-irq-affinity.sh
+
+[Install]
+WantedBy=multi-user.target

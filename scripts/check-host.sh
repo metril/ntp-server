@@ -240,31 +240,71 @@ if [ -z "$rt_cgroup_found" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Pin the eth0 RX IRQ(s) to cpu 5, alongside chrony's cpuset (compose.yaml
+# Pin the NIC's IRQ(s) to cpu 5, alongside chrony's cpuset (compose.yaml
 # pins chrony to cpus 4,5) so interrupt handling and chronyd share an A76
 # core close to each other instead of contending with the capture exporter
-# (pinned to 6,7).
+# (pinned to 6,7). A systemd unit re-applies the pin at boot. The NIC is the
+# default route's interface unless NTP_NIC overrides it.
 # ---------------------------------------------------------------------------
-eth0_irqs=$(grep -E 'eth0' /proc/interrupts 2>/dev/null | awk -F: '{print $1}' | tr -d ' ')
-if [ -z "$eth0_irqs" ]; then
-    warn "no eth0 IRQ found in /proc/interrupts, skipping IRQ affinity pin"
+nic="${NTP_NIC:-}"
+if [ -z "$nic" ] && command -v ip >/dev/null 2>&1; then
+    nic=$(ip -o route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')
+fi
+nic_irqs=""
+if [ -n "$nic" ]; then
+    # A whole field equal to the interface, or starting "<nic>-" / "<nic>:".
+    nic_irqs=$(awk -v nic="$nic" '$1 ~ /^[0-9]+:$/ {
+        for (i = 2; i <= NF; i++) {
+            f = $i
+            sub(/,$/, "", f)
+            if (f == nic || index(f, nic "-") == 1 || index(f, nic ":") == 1) {
+                sub(/:$/, "", $1)
+                print $1
+                break
+            }
+        }
+    }' /proc/interrupts 2>/dev/null)
+fi
+if [ -z "$nic" ]; then
+    warn "no default-route interface found (set NTP_NIC), skipping IRQ affinity pin"
+elif [ -z "$nic_irqs" ]; then
+    warn "no $nic IRQ found in /proc/interrupts, skipping IRQ affinity pin"
 else
-    for irq in $eth0_irqs; do
-        affinity_file="/proc/irq/${irq}/smp_affinity_list"
-        if [ ! -w "$affinity_file" ] && [ "$(id -u)" != "0" ] && ! command -v sudo >/dev/null 2>&1; then
-            warn "cannot write $affinity_file (no root/sudo) - pin eth0 IRQ $irq to cpu 5 manually"
-            continue
-        fi
-        current=$(cat "$affinity_file" 2>/dev/null || echo "?")
-        if [ "$current" = "5" ]; then
-            info "eth0 IRQ $irq already pinned to cpu 5"
-        else
-            offer_fix \
-                "eth0 IRQ $irq affinity is '$current', not pinned to cpu 5" \
-                "sh -c 'echo 5 > $affinity_file'" \
-                warn
-        fi
+    script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    unit_dir=/etc/systemd/system
+    dropin="$unit_dir/nic-irq-affinity.service.d/nic.conf"
+    pin_problem=""
+    for irq in $nic_irqs; do
+        current=$(cat "/proc/irq/${irq}/smp_affinity_list" 2>/dev/null || echo "?")
+        [ "$current" = "5" ] || pin_problem="$pin_problem IRQ $irq affinity is '$current';"
     done
+    if ! systemctl is-enabled --quiet nic-irq-affinity.service 2>/dev/null; then
+        pin_problem="$pin_problem nic-irq-affinity.service is not enabled;"
+    fi
+    if ! cmp -s "$script_dir/nic-irq-affinity.sh" /usr/local/sbin/nic-irq-affinity.sh ||
+        ! cmp -s "$script_dir/nic-irq-affinity.service" "$unit_dir/nic-irq-affinity.service"; then
+        pin_problem="$pin_problem installed pin script/unit missing or outdated;"
+    fi
+    dropin_nic=$(sed -n 's/^Environment=NTP_NIC=//p' "$dropin" 2>/dev/null)
+    if [ "$dropin_nic" != "${NTP_NIC:-}" ]; then
+        pin_problem="$pin_problem boot-time NTP_NIC override is '$dropin_nic', want '${NTP_NIC:-}';"
+    fi
+    if [ -z "$pin_problem" ]; then
+        info "$nic IRQ(s) pinned to cpu 5 and nic-irq-affinity.service is enabled"
+    else
+        pin_cmd="install -m 0755 \"$script_dir/nic-irq-affinity.sh\" /usr/local/sbin/nic-irq-affinity.sh && install -m 0644 \"$script_dir/nic-irq-affinity.service\" $unit_dir/nic-irq-affinity.service"
+        # The unit doesn't inherit this shell's environment, so persist an override.
+        if [ -n "${NTP_NIC:-}" ]; then
+            pin_cmd="$pin_cmd && mkdir -p $unit_dir/nic-irq-affinity.service.d && printf \"[Service]\nEnvironment=NTP_NIC=%s\n\" \"$NTP_NIC\" > $dropin"
+        else
+            pin_cmd="$pin_cmd && rm -f $dropin"
+        fi
+        pin_cmd="$pin_cmd && systemctl daemon-reload && systemctl enable nic-irq-affinity.service && systemctl restart nic-irq-affinity.service"
+        offer_fix \
+            "$nic cpu 5 IRQ pin:${pin_problem%;}" \
+            "sh -c '$pin_cmd'" \
+            warn
+    fi
 fi
 
 # ---------------------------------------------------------------------------

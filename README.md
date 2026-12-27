@@ -91,10 +91,14 @@ outright.
 
 It also warns if RT group scheduling (`/sys/fs/cgroup/cpu.rt_runtime_us`) is active, since
 it can silently throttle chronyd's `CHRONY_SCHED_PRIORITY` real-time priority even with
-`CAP_SYS_NICE` granted — verify with `chrt -p $(pidof chronyd)` — and pins the eth0 RX
-IRQ(s) to cpu 5 (alongside `chrony`'s `cpuset: "4,5"`) so interrupt handling and chronyd
-share cores instead of contending with the exporter on `6,7`. It also asserts at least
+`CAP_SYS_NICE` granted — verify with `chrt -p $(pidof chronyd)`. It also asserts at least
 2 GB of RAM when `CLIENTLOGLIMIT` (read from `.env`) is raised above 64 MiB.
+
+It pins the NIC's IRQ(s) to cpu 5 (alongside `chrony`'s `cpuset: "4,5"`) so interrupt
+handling and chronyd share cores instead of contending with the exporter on `6,7`. The NIC
+is the default route's interface (override with `NTP_NIC`). The fix installs
+`scripts/nic-irq-affinity.sh` and `nic-irq-affinity.service`, which re-applies the pin at
+every boot.
 
 It also creates `./chrony-data` next to the compose file if missing. Alloy keeps its state
 (remote_write WAL, log positions) on a 256m tmpfs so it never writes to the Pi's storage;
@@ -287,10 +291,12 @@ and `cap_add: [NET_RAW]`.
 
 Every `CLIENTS_POLL_INTERVAL` seconds (default 15) the collector flushes its in-memory
 aggregates: `ntp_client_requests_total` and `ntp_client_requests_by_asn_total` count
-packets whose destination port is 123; `ntp_client_drops_total` is
+client requests (packets to port 123 on a local address); `ntp_client_drops_total` is
 `max(0, requests - responses)` per country per flush, i.e. requests not answered within
-the flush window, mostly chrony's `ratelimit` drops, with small noise from flush-boundary
-skew and any kernel capture loss (see `ntp_capture_kernel_drops_total`);
+the flush window. Replies to clients that use source port 123 (both ports 123) are told
+apart from requests by a local source IP. What remains is mostly chrony's `ratelimit`
+drops, plus flush-boundary skew and capture loss (see `ntp_capture_kernel_drops_total`).
+`chrony_serverstats_ntp_packets_dropped_total` is the authoritative drop count.
 `ntp_clients_active` is the number of distinct IPs seen in the last 300s;
 `ntp_clients_unique_daily` is a HyperLogLog estimate (~1 % error) over 24 hourly sketches;
 `ntp_clients_scrape_success` is 1 while the capture socket is open.
