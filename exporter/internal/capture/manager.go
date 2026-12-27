@@ -17,7 +17,9 @@ import (
 )
 
 const (
-	blockSize    = 1 << 20 // 1 MiB blocks
+	// Each block retires after blockTimeout (1 ms) even when mostly empty,
+	// so the block count bounds how long a reader stall can be absorbed.
+	blockSize    = 1 << 16 // 64 KiB blocks
 	blockTimeout = 1 * time.Millisecond
 	fanoutID     = 0x4E54 // "NT" -- arbitrary, just needs to be shared by all workers in this process
 

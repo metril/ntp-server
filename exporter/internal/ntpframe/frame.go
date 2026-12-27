@@ -43,7 +43,12 @@ func ntpVersion(payload []byte) string {
 // ParseNTPFrame classifies one captured Ethernet frame as an NTP request or
 // response and extracts its NTP-layer fields. Returns (Parsed{}, false) if
 // the frame isn't a parseable NTP-over-UDP packet.
-func ParseNTPFrame(frame []byte) (Parsed, bool) {
+//
+// When both ports are 123 (clients using source port 123, and our replies to
+// them) the ports can't tell the direction: a source IP that isLocal reports
+// as ours makes it a response, anything else a request. A nil isLocal treats
+// every such frame as a request.
+func ParseNTPFrame(frame []byte, isLocal func(net.IP) bool) (Parsed, bool) {
 	n := len(frame)
 	if n < EthHdrLen {
 		return Parsed{}, false
@@ -101,7 +106,8 @@ func ParseNTPFrame(frame []byte) (Parsed, bool) {
 	payload := frame[off:]
 
 	var direction, ip string
-	if dport == NTPPort {
+	fromLocal := sport == NTPPort && isLocal != nil && isLocal(src)
+	if dport == NTPPort && !fromLocal {
 		direction, ip = "request", src.String()
 	} else if sport == NTPPort {
 		direction, ip = "response", dst.String()
@@ -131,9 +137,10 @@ func ParseNTPFrame(frame []byte) (Parsed, bool) {
 }
 
 // ParseFrame is a thin wrapper for callers that only need direction/IP, like
-// parse_frame() in exporter.py.
+// parse_frame() in exporter.py. It has no local address set, so a frame with
+// both ports 123 is always a request.
 func ParseFrame(frame []byte) (direction, ip string, ok bool) {
-	p, ok := ParseNTPFrame(frame)
+	p, ok := ParseNTPFrame(frame, nil)
 	if !ok {
 		return "", "", false
 	}

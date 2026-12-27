@@ -200,7 +200,7 @@ func ntpPayload(version byte, xmt, org []byte) []byte {
 func TestParseNTPFrameV4RequestReportsVersionAndFamily(t *testing.T) {
 	payload := ntpPayload(4, nil, nil)
 	frame := eth(ipv4("203.0.113.5", "198.51.100.1", udp(41234, 123, payload), 0), EthertypeIPv4, false)
-	p, ok := ParseNTPFrame(frame)
+	p, ok := ParseNTPFrame(frame, nil)
 	if !ok {
 		t.Fatal("expected ok")
 	}
@@ -215,7 +215,7 @@ func TestParseNTPFrameV4RequestReportsVersionAndFamily(t *testing.T) {
 func TestParseNTPFrameV3RequestReportsVersion(t *testing.T) {
 	payload := ntpPayload(3, nil, nil)
 	frame := eth(ipv4("203.0.113.5", "198.51.100.1", udp(41234, 123, payload), 0), EthertypeIPv4, false)
-	p, _ := ParseNTPFrame(frame)
+	p, _ := ParseNTPFrame(frame, nil)
 	if p.Version != "3" {
 		t.Fatalf("got %q", p.Version)
 	}
@@ -224,7 +224,7 @@ func TestParseNTPFrameV3RequestReportsVersion(t *testing.T) {
 func TestParseNTPFrameOutOfRangeVersionIsOther(t *testing.T) {
 	payload := ntpPayload(7, nil, nil)
 	frame := eth(ipv4("203.0.113.5", "198.51.100.1", udp(41234, 123, payload), 0), EthertypeIPv4, false)
-	p, _ := ParseNTPFrame(frame)
+	p, _ := ParseNTPFrame(frame, nil)
 	if p.Version != "other" {
 		t.Fatalf("got %q", p.Version)
 	}
@@ -233,7 +233,7 @@ func TestParseNTPFrameOutOfRangeVersionIsOther(t *testing.T) {
 func TestParseNTPFrameIPv6Family(t *testing.T) {
 	payload := ntpPayload(4, nil, nil)
 	frame := eth(ipv6("2001:db8::1", "2001:db8::2", udp(41234, 123, payload), 0), EthertypeIPv6, false)
-	p, _ := ParseNTPFrame(frame)
+	p, _ := ParseNTPFrame(frame, nil)
 	if p.Family != "ipv6" {
 		t.Fatalf("got %q", p.Family)
 	}
@@ -243,11 +243,11 @@ func TestParseNTPFrameRequestAndResponseXidMatchForEchoedPair(t *testing.T) {
 	xmt := bytes(0xab, 8)
 	reqPayload := ntpPayload(4, xmt, nil)
 	reqFrame := eth(ipv4("203.0.113.5", "198.51.100.1", udp(41234, 123, reqPayload), 0), EthertypeIPv4, false)
-	req, _ := ParseNTPFrame(reqFrame)
+	req, _ := ParseNTPFrame(reqFrame, nil)
 
 	respPayload := ntpPayload(4, nil, xmt)
 	respFrame := eth(ipv4("198.51.100.1", "203.0.113.5", udp(123, 41234, respPayload), 0), EthertypeIPv4, false)
-	resp, _ := ParseNTPFrame(respFrame)
+	resp, _ := ParseNTPFrame(respFrame, nil)
 
 	if string(req.XID) != string(xmt) || string(resp.XID) != string(xmt) {
 		t.Fatalf("xid mismatch: req=%x resp=%x want=%x", req.XID, resp.XID, xmt)
@@ -256,7 +256,7 @@ func TestParseNTPFrameRequestAndResponseXidMatchForEchoedPair(t *testing.T) {
 
 func TestParseNTPFrameShortPayloadHasNoVersionOrXid(t *testing.T) {
 	frame := eth(ipv4("203.0.113.5", "198.51.100.1", udp(41234, 123, bytes(0x23, 10)), 0), EthertypeIPv4, false)
-	p, ok := ParseNTPFrame(frame)
+	p, ok := ParseNTPFrame(frame, nil)
 	if !ok {
 		t.Fatal("expected ok")
 	}
@@ -266,7 +266,41 @@ func TestParseNTPFrameShortPayloadHasNoVersionOrXid(t *testing.T) {
 }
 
 func TestParseNTPFrameMalformedFrameReturnsNone(t *testing.T) {
-	if _, ok := ParseNTPFrame(bytes(0, 6)); ok {
+	if _, ok := ParseNTPFrame(bytes(0, 6), nil); ok {
 		t.Fatal("expected not ok")
+	}
+}
+
+// Clients using source port 123 get replies with sport=dport=123, so only
+// the local source IP tells a reply from a request.
+func TestParseNTPFramePort123BothSides(t *testing.T) {
+	xmt, org := bytes(0xab, 8), bytes(0xcd, 8)
+	payload := ntpPayload(4, xmt, org)
+	for _, tc := range []struct {
+		name           string
+		wrap           func(src, dst string) []byte
+		server, client string
+	}{
+		{"ipv4", func(src, dst string) []byte {
+			return eth(ipv4(src, dst, udp(123, 123, payload), 0), EthertypeIPv4, false)
+		}, "198.51.100.1", "203.0.113.5"},
+		{"ipv6", func(src, dst string) []byte {
+			return eth(ipv6(src, dst, udp(123, 123, payload), 0), EthertypeIPv6, false)
+		}, "2001:db8::2", "2001:db8::1"},
+	} {
+		isLocal := func(ip net.IP) bool { return ip.String() == tc.server }
+
+		req, ok := ParseNTPFrame(tc.wrap(tc.client, tc.server), isLocal)
+		if !ok || req.Direction != "request" || req.IP.String() != tc.client || string(req.XID) != string(xmt) {
+			t.Errorf("%s request: got %+v %v", tc.name, req, ok)
+		}
+		resp, ok := ParseNTPFrame(tc.wrap(tc.server, tc.client), isLocal)
+		if !ok || resp.Direction != "response" || resp.IP.String() != tc.client || string(resp.XID) != string(org) {
+			t.Errorf("%s reply: got %+v %v", tc.name, resp, ok)
+		}
+		old, _ := ParseNTPFrame(tc.wrap(tc.server, tc.client), nil)
+		if old.Direction != "request" {
+			t.Errorf("%s nil isLocal: got %q", tc.name, old.Direction)
+		}
 	}
 }

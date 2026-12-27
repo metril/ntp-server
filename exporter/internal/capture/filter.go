@@ -33,7 +33,7 @@ func ShouldAccept(p ntpframe.Parsed, local *LocalIPs) bool {
 // accepted frames to the collector. Pulled out of RunWorker so it's
 // unit-testable without a real socket.
 func ProcessFrame(collector *aggregate.Collector, local *LocalIPs, workerIdx int, data []byte, ts time.Time) {
-	parsed, ok := ntpframe.ParseNTPFrame(data)
+	parsed, ok := ntpframe.ParseNTPFrame(data, local.Contains)
 	if !ok {
 		metrics.NtpCaptureParseErrorsTotal.Inc()
 		return
