@@ -219,24 +219,65 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# RT group scheduling (cpu.rt_runtime_us) throttles SCHED_FIFO/SCHED_RR
-# threads outside their allotted runtime; if the cgroup controller is
-# active, chronyd's sched_priority (CHRONY_SCHED_PRIORITY) may be silently
-# denied or throttled even though the container has CAP_SYS_NICE.
+# RT group scheduling (CONFIG_RT_GROUP_SCHED) gives cgroups no real-time
+# runtime by default (and cgroup v2 cannot grant any), so chronyd's SCHED_FIFO
+# request (CHRONY_SCHED_PRIORITY > 0) is refused despite CAP_SYS_NICE, and
+# chronyd logs nothing about it.
 # ---------------------------------------------------------------------------
-rt_cgroup_found=""
+env_file="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)/.env"
+sched_priority=0
+if [ -f "$env_file" ]; then
+    file_value=$(grep -E '^CHRONY_SCHED_PRIORITY=' "$env_file" 2>/dev/null | tail -n1 | cut -d= -f2- | sed 's/[[:space:]]#.*//' | tr -d "\"' \r")
+    [ -n "$file_value" ] && sched_priority="$file_value"
+fi
+
+# on | off | unknown
+rt_group=""
 for rt_runtime_file in \
     /sys/fs/cgroup/cpu.rt_runtime_us \
     /sys/fs/cgroup/cpu/cpu.rt_runtime_us \
     /sys/fs/cgroup/cpu,cpuacct/cpu.rt_runtime_us
 do
-    if [ -e "$rt_runtime_file" ]; then
-        warn "RT group scheduling is active ($rt_runtime_file exists) - this can block chronyd's SCHED_FIFO request; verify with: chrt -p \$(pidof chronyd)"
-        rt_cgroup_found=1
-    fi
+    [ -e "$rt_runtime_file" ] && rt_group=on
 done
-if [ -z "$rt_cgroup_found" ]; then
-    info "no cpu.rt_runtime_us cgroup found (RT group scheduling not restricting SCHED_FIFO)"
+if [ -z "$rt_group" ]; then
+    kconfig=""
+    if [ -r /proc/config.gz ]; then
+        kconfig=$(gzip -dc /proc/config.gz 2>/dev/null)
+    fi
+    boot_config="/boot/config-$(uname -r)"
+    if [ -z "$kconfig" ] && [ -r "$boot_config" ]; then
+        kconfig=$(cat "$boot_config" 2>/dev/null)
+    fi
+    if [ -z "$kconfig" ]; then
+        rt_group=unknown
+    elif ! echo "$kconfig" | grep -q '^CONFIG_RT_GROUP_SCHED=y'; then
+        rt_group=off
+    else
+        rt_group=on
+        # Kernels that know rt_group_sched= (6.16+) list this option.
+        if echo "$kconfig" | grep -q 'CONFIG_RT_GROUP_SCHED_DEFAULT_DISABLED'; then
+            echo "$kconfig" | grep -q '^CONFIG_RT_GROUP_SCHED_DEFAULT_DISABLED=y' && rt_group=off
+            cmdline=$(cat /proc/cmdline 2>/dev/null)
+            for arg in $cmdline; do
+                case "$arg" in
+                    rt_group_sched=[1yY]*|rt_group_sched=[oO][nN]) rt_group=on ;;
+                    rt_group_sched=[0nN]*|rt_group_sched=[oO][fF]*) rt_group=off ;;
+                esac
+            done
+        fi
+    fi
+fi
+
+case "$rt_group" in
+    on) rt_msg="RT group scheduling is active - chronyd's SCHED_FIFO request will likely be refused (6.16+ kernels: boot with rt_group_sched=0); verify with: chrt -p \$(pidof chronyd)" ;;
+    unknown) rt_msg="RT group scheduling: unknown (cannot read the kernel config); verify SCHED_FIFO with: chrt -p \$(pidof chronyd)" ;;
+    *) rt_msg="RT group scheduling is not active (does not restrict SCHED_FIFO)" ;;
+esac
+if [ "$rt_group" != "off" ] && [ "$sched_priority" -gt 0 ] 2>/dev/null; then
+    warn "CHRONY_SCHED_PRIORITY=${sched_priority}: $rt_msg"
+else
+    info "$rt_msg (CHRONY_SCHED_PRIORITY=${sched_priority})"
 fi
 
 # ---------------------------------------------------------------------------
@@ -312,7 +353,6 @@ fi
 # an 8 GB Pi; on a much smaller host it could pressure chronyd/the kernel
 # page cache. Only a FAIL-worthy sanity check, not a tuning recommendation.
 # ---------------------------------------------------------------------------
-env_file="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)/.env"
 clientloglimit=268435456
 if [ -f "$env_file" ]; then
     file_value=$(grep -E '^CLIENTLOGLIMIT=' "$env_file" 2>/dev/null | tail -n1 | cut -d= -f2-)

@@ -10,7 +10,8 @@ __POOL_SERVERS__
 
 driftfile /var/lib/chrony/drift
 makestep 1.0 3
-leapsectz right/UTC
+# Leap seconds from the tzdata package; rebuild the image to refresh the list.
+leapseclist /usr/share/zoneinfo/leap-seconds.list
 # rtcsync
 # ^ commented: Orange Pi often has no RTC.
 

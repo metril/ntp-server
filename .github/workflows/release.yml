@@ -40,8 +40,9 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=chrony
-          cache-to: type=gha,mode=max,scope=chrony
+          # Uncached, so every release gets current tzdata (leap-second list).
+          pull: true
+          no-cache: true
 
       - uses: softprops/action-gh-release@v3
         with:

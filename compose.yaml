@@ -15,7 +15,7 @@ services:
       RATELIMIT_LEAK: ${RATELIMIT_LEAK:-1}
       CLIENTLOGLIMIT: ${CLIENTLOGLIMIT:-268435456}
       NTS_ENABLED: ${NTS_ENABLED:-false}
-      CHRONY_SCHED_PRIORITY: ${CHRONY_SCHED_PRIORITY:-1}
+      CHRONY_SCHED_PRIORITY: ${CHRONY_SCHED_PRIORITY:-0}
 
     volumes:
       - ./chrony-data:/var/lib/chrony
@@ -27,8 +27,8 @@ services:
 
     # Alpine chronyd binds ports then drops privs to the `chrony` user.
     # Trim these after testing on the Pi if some prove unnecessary. SYS_NICE
-    # and IPC_LOCK back CHRONY_SCHED_PRIORITY's sched_priority/lock_all (see
-    # chrony.conf.template) - chronyd degrades gracefully without them.
+    # backs the optional CHRONY_SCHED_PRIORITY, IPC_LOCK backs lock_all (see
+    # chrony.conf.template).
     cap_drop:
       - ALL
     cap_add:
@@ -40,9 +40,19 @@ services:
       - DAC_OVERRIDE
       - SYS_NICE
       - IPC_LOCK
+      # Lets the root entrypoint signal chronyd (uid chrony): clean stop and
+      # the restart on NTS cert renewal.
+      - KILL
 
     security_opt:
       - no-new-privileges:true
+
+    # lock_all locks all of chronyd's memory, which outgrows Docker's 8 MiB
+    # default limit (IPC_LOCK doesn't survive the privilege drop).
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
 
     healthcheck:
       # No "-h 127.0.0.1": chronyc defaults to the unix command socket at
@@ -64,7 +74,7 @@ services:
     # this container can read the chronyd unix socket under /run/chrony
     # (0660, owned by chrony:chrony). Verify after any base-image bump with:
     #   docker build -t ntp-server . && docker run --rm --entrypoint sh ntp-server -c 'id chrony'
-    # Alpine 3.20's `chrony` package currently yields uid=100 gid=101.
+    # Alpine 3.23's `chrony` package currently yields uid=100 gid=101.
     user: "100:101"
 
     volumes:

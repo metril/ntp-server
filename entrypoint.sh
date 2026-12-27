@@ -21,7 +21,7 @@ RATELIMIT_INTERVAL="${RATELIMIT_INTERVAL:--4}"
 RATELIMIT_BURST="${RATELIMIT_BURST:-16}"
 RATELIMIT_LEAK="${RATELIMIT_LEAK:-1}"
 CLIENTLOGLIMIT="${CLIENTLOGLIMIT:-268435456}"
-CHRONY_SCHED_PRIORITY="${CHRONY_SCHED_PRIORITY:-1}"
+CHRONY_SCHED_PRIORITY="${CHRONY_SCHED_PRIORITY:-0}"
 POOL_SERVERS="${POOL_SERVERS:-}"
 
 if [ -z "${GRANDMASTER_HOST:-}" ]; then
@@ -40,12 +40,10 @@ render_pool_servers() {
 }
 
 render_sched_config() {
-	# sched_priority N runs chronyd's clock/packet handling under SCHED_FIFO
-	# at real-time priority N, and lock_all (in the template) mlockall()s it
-	# so it's never paged out under memory pressure. Both are best-effort:
-	# chronyd logs and continues if sched_setscheduler/mlockall fail (e.g.
-	# no CAP_SYS_NICE/CAP_IPC_LOCK, or RT group scheduling denying the
-	# request - see scripts/check-host.sh), it just runs unprioritized.
+	# sched_priority N (N > 0, off by default) asks for SCHED_FIFO at that
+	# priority. Best-effort: if the kernel refuses (no CAP_SYS_NICE, or RT
+	# group scheduling - see scripts/check-host.sh), chronyd runs unprioritized
+	# without logging anything. lock_all (in the template) is independent.
 	if [ "${CHRONY_SCHED_PRIORITY:-0}" -gt 0 ] 2>/dev/null; then
 		printf 'sched_priority %s\n' "$CHRONY_SCHED_PRIORITY"
 	else
@@ -156,9 +154,9 @@ chronyd -d -f "$RENDERED" &
 CHRONYD_PID=$!
 
 if [ "$NTS_ENABLED" = "true" ]; then
-	# chrony 4.5 cannot hot-reload ntsservercert/ntsserverkey ("chronyd
+	# chrony 4.8 cannot hot-reload ntsservercert/ntsserverkey ("chronyd
 	# needs to be restarted in order to load a renewed certificate" -
-	# chrony-project.org/doc/4.5/chrony.conf.html; chronyc rekey only
+	# chrony-project.org/doc/4.8/chrony.conf.html; chronyc rekey only
 	# reloads externally-managed NTS server keys, not this TLS cert/key
 	# pair). So on change we just exit and let `restart: unless-stopped`
 	# bring chronyd back up with the new files. NTS-KE cookies survive via

@@ -89,9 +89,9 @@ The checker offers to raise all three via one `sysctl.d` drop-in; it's a `WARN`,
 `FAIL`, because a capped buffer degrades under load rather than breaking the container
 outright.
 
-It also warns if RT group scheduling (`/sys/fs/cgroup/cpu.rt_runtime_us`) is active, since
-it can silently throttle chronyd's `CHRONY_SCHED_PRIORITY` real-time priority even with
-`CAP_SYS_NICE` granted — verify with `chrt -p $(pidof chronyd)`. It also asserts at least
+It also checks RT group scheduling (kernel config and `/proc/cmdline`), which makes the
+kernel refuse chronyd's real-time priority: a warning if `CHRONY_SCHED_PRIORITY` in `.env`
+is above `0`, otherwise informational (see "Real-time scheduling" below). It also asserts at least
 2 GB of RAM when `CLIENTLOGLIMIT` (read from `.env`) is raised above 64 MiB.
 
 It pins the NIC's IRQ(s) to cpu 5 (alongside `chrony`'s `cpuset: "4,5"`) so interrupt
@@ -131,7 +131,7 @@ Copy `.env.example` to `.env` and fill in:
 | `POOL_SERVERS` | no | Extra space-separated fallback NTP servers (added on top of the built-in `time.cloudflare.com`, `time.nist.gov`, `pool 2.pool.ntp.org`). |
 | `RATELIMIT_INTERVAL` / `RATELIMIT_BURST` / `RATELIMIT_LEAK` | no | `ratelimit` line defaults (`-4` / `16` / `1`), sized for ~5K req/s pool traffic; see "Rate limit & clientloglimit tuning" below to tighten back down. |
 | `CLIENTLOGLIMIT` | no | Bytes of per-client log memory (default `268435456` = 256 MiB, ~2.6M client records); never set `noclientlog`, it disables `ratelimit`. |
-| `CHRONY_SCHED_PRIORITY` | no | SCHED_FIFO priority for chronyd (default `1`); `0` disables real-time scheduling and `mlockall`. Needs `SYS_NICE`/`IPC_LOCK` (granted in `compose.yaml`); chronyd falls back gracefully if either is denied. |
+| `CHRONY_SCHED_PRIORITY` | no | SCHED_FIFO priority for chronyd (default `0` = no real-time scheduling). The kernel may refuse it silently; see "Real-time scheduling". |
 | `NTP_CAPTURE_WORKERS` | no | Capture worker threads reading the TPACKET_V3 ring, fanned out via `PACKET_FANOUT` (default `4`). |
 | `NTP_CAPTURE_RING_BYTES` | no | Total size in bytes of the capture ring buffer (default `67108864` = 64 MiB). Raise if `ntp_capture_kernel_drops_total` climbs under load. |
 | `NTS_ENABLED` | no | `true` to enable NTS (see below); default `false`. |
@@ -267,16 +267,34 @@ RATELIMIT_LEAK=2
 
 ### Real-time scheduling
 
-`CHRONY_SCHED_PRIORITY` (default `1`) runs chronyd's clock/packet handling under
-`SCHED_FIFO` and locks its memory (`lock_all` in `chrony.conf.template`) so it isn't
-preempted or paged out under load. Both are best-effort: chronyd logs a warning and
-continues unprivileged if `sched_setscheduler`/`mlockall` are denied (missing
-`CAP_SYS_NICE`/`CAP_IPC_LOCK`, or RT group scheduling on the host — see
-`scripts/check-host.sh`, which warns if `cpu.rt_runtime_us` is present and suggests
-`chrt -p $(pidof chronyd)` to confirm the priority actually applied). Set it to `0` to
-disable. `compose.yaml` also pins `chrony` to cpus `4,5` and `ntp-clients-exporter` to
-`6,7`, off the Orange Pi 5's A55 cluster (0-3), so both stay on A76 cores without
-contending with each other.
+`CHRONY_SCHED_PRIORITY` above `0` asks for `SCHED_FIFO` at that priority (`SYS_NICE` is
+granted in `compose.yaml`). It is off by default: this server does not need it. If the
+kernel refuses, chronyd runs unprioritized and logs nothing, so check with
+`chrt -p $(pidof chronyd)`.
+
+On kernels built with `CONFIG_RT_GROUP_SCHED=y`, containers on cgroup v2 have no real-time
+budget, so the request is most likely refused and no compose setting helps. Kernels 6.16
+and newer can turn RT group scheduling off with the `rt_group_sched=0` boot parameter.
+`scripts/check-host.sh` reports which case applies.
+
+### Memory locking
+
+`lock_all` in `chrony.conf.template` keeps chronyd from being paged out, whatever the
+scheduling priority. `compose.yaml` sets `ulimits: memlock: -1` for it; without that
+Docker's 8 MiB limit applies and chronyd logs `setrlimit() failed`. Locked memory stays
+resident: about 10 MiB at startup, growing with the client log, so budget at least
+`CLIENTLOGLIMIT` (256 MiB by default) of RAM for it.
+
+`compose.yaml` also pins `chrony` to cpus `4,5` and `ntp-clients-exporter` to `6,7`, off
+the Orange Pi 5's A55 cluster (0-3), so both stay on A76 cores without contending with
+each other.
+
+## Leap seconds
+
+The image runs chrony 4.8 (Alpine 3.23) with `leapseclist`, reading
+`/usr/share/zoneinfo/leap-seconds.list` from the image's `tzdata` package. The list has an
+expiry date and is only updated by a new image, so pull a fresh release (or rebuild with
+`docker build --pull --no-cache`) from time to time, at least every few months.
 
 ## Client geography + pool.ntp.org score
 
@@ -353,7 +371,7 @@ Setup:
 - Cert/key renewal is **external** — nothing in this stack issues or renews certificates.
   Point `NTS_CERT_DIR` at the directory your renewal process (e.g. certbot) writes into
   (not the individual files — see `.env.example`).
-- chrony 4.5 cannot hot-reload `ntsservercert`/`ntsserverkey`. The entrypoint watches the
+- chrony 4.8 cannot hot-reload `ntsservercert`/`ntsserverkey`. The entrypoint watches the
   mounted cert/key directories with `inotifywait` (watching directories, not the files
   themselves, since certbot's renewal replaces files in `archive/` and repoints the
   `live/` symlinks rather than editing them in place) and re-hashes the cert+key on any
